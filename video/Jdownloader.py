@@ -90,8 +90,7 @@ def _connect(force=False):
                 except Exception:
                     continue
         raise ConnectionError(
-            "Could not connect to JDownloader. Make sure JDownloader is running "
-            "and logged in with the device 'JDownloader@makwana'."
+            "Start the JDownloader first"
         )
     return device
 

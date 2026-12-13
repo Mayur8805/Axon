@@ -1,4 +1,7 @@
 anyio==4.13.0
+fastapi==0.162.0
+uvicorn==0.54.0
+websockets>=14
 beautifulsoup4==4.14.3
 bs4==0.0.2
 certifi==2026.4.22
@@ -34,7 +37,7 @@ term-image==0.7.2
 textual==8.2.5
 textual-image==0.12.0
 Telethon==1.40.0
-typing_extensions==4.15.0
+typing_extensions==4.16.0
 uc-micro-py==2.0.0
 urllib3==2.6.3
 yt-dlp==2026.3.17

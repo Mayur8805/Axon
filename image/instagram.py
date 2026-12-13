@@ -59,13 +59,26 @@ def settings_fn(action, settings=None):
                 "image": bool(media_config.get("image", False)),
                 "video": bool(media_config.get("video", False)),
                 DOWNLOAD_ALL_OPTION: download_all,
+                "download_all": download_all,
+            },
+            "text_values": {
+                # Show the resolved default so the web input is pre-filled
+                # (and stays blue) even when no custom path was saved.
+                "cookie_path": instagram_config.get("cookie_path") or str(COOKIES_FILE),
             },
         }
 
     if action == "save" and settings:
         values = settings.get("values", {})
         instagram_config["media"] = {opt: bool(values.get(opt, False)) for opt in MEDIA_OPTIONS}
-        instagram_config["download_all"] = bool(values.get(DOWNLOAD_ALL_OPTION, False))
+        instagram_config["download_all"] = bool(
+            values.get(DOWNLOAD_ALL_OPTION, False) or values.get("download_all", False)
+        )
+        cookie_path = (settings.get("text_values") or {}).get("cookie_path", "")
+        if cookie_path:
+            instagram_config["cookie_path"] = cookie_path
+        else:
+            instagram_config.pop("cookie_path", None)
         save_config(config)
 
 
@@ -110,11 +123,62 @@ def _gallery_dl_filter(values: dict) -> str:
 
 def _gallery_dl_options(values: dict) -> list[str]:
     videos = bool(values.get("video", False))
-    return ["--option", f"extractor.instagram.videos={'true' if videos else 'false'}"]
+    # Instagram's default user-resolution strategy ("search","web") no longer
+    # works: the search endpoint 404s and the web page no longer embeds the
+    # profile_id gallery-dl used to scrape. The "info" strategy hits
+    # /v1/users/web_profile_info/, which is the endpoint that still returns
+    # the user. Without this every fetch raises NotFoundError regardless of
+    # whether the cookies are valid.
+    return [
+        "--option", f"extractor.instagram.videos={'true' if videos else 'false'}",
+        "--option", "extractor.instagram.user-strategy=info",
+    ]
 
 
-def _cookies_args() -> list[str]:
-    return [f"--cookies={COOKIES_FILE}"] if COOKIES_FILE.exists() else []
+def _cookie_path(settings: dict | None = None) -> Path:
+    """Resolve the cookies file: explicit web settings win, then the persisted
+    config, then the default cookies.txt next to the project root."""
+    if settings:
+        p = (settings.get("text_values") or {}).get("cookie_path")
+        if p:
+            return Path(p)
+    config = load_config()
+    p = config.get(SETTINGS_KEY, {}).get("cookie_path")
+    if p:
+        return Path(p)
+    return COOKIES_FILE
+
+
+def _cookies_args(cookie_path=None) -> list[str]:
+    path = Path(cookie_path) if cookie_path else _cookie_path()
+    return [f"--cookies={path}"] if path.exists() else []
+
+
+# gallery-dl reports an expired/invalid Instagram session with these markers.
+_AUTH_ERROR_MARKERS = (
+    "login required",
+    "please log in",
+    "log in to",
+    "401",
+    "unauthorized",
+    "authentication required",
+    "authorization required",
+    "session expired",
+    "cookies have expired",
+    "cookies are expired",
+    "not authorized",
+)
+
+AUTH_ERROR_MESSAGE = (
+    "Instagram session expired — your cookies.txt is no longer valid. "
+    "Hover the 🛈 next to 'Cookie file path' in Settings for the steps to "
+    "export a fresh cookies.txt, then update the path."
+)
+
+
+def _is_auth_error(text: str) -> bool:
+    t = (text or "").lower()
+    return any(marker in t for marker in _AUTH_ERROR_MARKERS)
 
 
 # Instagram rejects gallery-dl's default Firefox UA with "useragent mismatch",
@@ -239,7 +303,9 @@ def fetch_instagram_posts(query: str, on_result=None, cancel_event=None) -> list
     THUMB_CACHE.mkdir(parents=True, exist_ok=True)
 
     url = _build_instagram_url(query)
-    values = settings_fn("load").get("values", {"image": True, "video": True})
+    loaded = settings_fn("load")
+    values = loaded.get("values", {"image": True, "video": True})
+    cookie_path = (loaded.get("text_values") or {}).get("cookie_path")
     allowed_exts = _allowed_exts(values)
     _log(f"[fetch] URL: {url}")
 
@@ -252,7 +318,7 @@ def fetch_instagram_posts(query: str, on_result=None, cancel_event=None) -> list
     with tempfile.TemporaryDirectory(prefix="axon_ig_") as tmp:
         command = [
             "gallery-dl",
-            *_cookies_args(),
+            *_cookies_args(cookie_path),
             *_user_agent_args(),
             *_gallery_dl_options(values),
             "--write-info-json",
@@ -375,7 +441,7 @@ def fetch_instagram_posts(query: str, on_result=None, cancel_event=None) -> list
 
         if not items:
             _log("[fetch] no media — falling back to filename lines")
-            return _parse_filename_lines("".join(stdout_lines), on_result)
+            return _parse_filename_lines("".join(stdout_lines), on_result, rc)
 
         _log(f"[fetch] total media items: {len(items)}")
         return items
@@ -383,7 +449,7 @@ def fetch_instagram_posts(query: str, on_result=None, cancel_event=None) -> list
 
 # ── fallback: parse # filename lines ─────────────────────────────────────────
 
-def _parse_filename_lines(stdout: str, on_result) -> list[dict]:
+def _parse_filename_lines(stdout: str, on_result, rc: int = 0) -> list[dict]:
     posts: dict[str, dict] = {}
     order: list[str]       = []
 
@@ -422,27 +488,82 @@ def _parse_filename_lines(stdout: str, on_result) -> list[dict]:
             posts[post_id]["title"] = f"{posts[post_id]['_base_title']}  [{posts[post_id]['_count']} photos]"
 
     items = [posts[k] for k in order]
-    if not items:
-        err = _err_item("⚠ No posts found.")
-        if on_result:
-            on_result(err)
-        return [err]
-    return items
+    if items:
+        return items
+
+    # No media was written. Surface the real gallery-dl error instead of a
+    # misleading "No posts found" — the scraper can fail for auth (expired
+    # cookies), a private/nonexistent user, or a 429 rate-limit, and the user
+    # needs to know which one to fix.
+    err = _extract_error(stdout, rc)
+    if on_result:
+        on_result(err)
+    return [err]
+
+
+def _extract_error(stdout: str, rc: int) -> dict:
+    """Pull the most informative [instagram][error]/[info] line out of output."""
+    msg = ""
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Prefer explicit errors; fall back to rate-limit / waiting notices.
+        if "[error]" in line:
+            msg = line
+            break
+        if "[info]" in line and (
+            "Too Many Requests" in line or "Waiting for" in line
+        ):
+            msg = line
+    if not msg:
+        msg = "No posts found."
+    if _is_auth_error(msg):
+        # Expired cookies are the most common cause — show a clear, actionable
+        # message instead of gallery-dl's raw 401/login-required line.
+        msg = AUTH_ERROR_MESSAGE
+    elif rc and rc != 0:
+        msg = f"{msg} (gallery-dl exit {rc})"
+    return {
+        "title": msg, "url": "", "thumbnail": "",
+        "shortcode": "", "date": "", "_meta": {},
+        "_urls": [], "_count": 0, "_error": True,
+    }
 
 
 def _err_item(msg: str) -> dict:
     return {
         "title": msg, "url": "", "thumbnail": "",
         "shortcode": "", "date": "", "_meta": {},
-        "_urls": [], "_count": 0,
+        "_urls": [], "_count": 0, "_error": True,
     }
 
 
 # ── download ──────────────────────────────────────────────────────────────────
 
 def download_instagram_post(item: dict, progress_hook=None, settings=None) -> None:
-    if "_download_all_items" in item:
+    # Truthiness check: the web normalizer always attaches the key (possibly an
+    # empty list), so a key-presence check would hijack every single download.
+    if item.get("_download_all_items"):
         download_instagram_items(item.get("_download_all_items", []), progress_hook=progress_hook)
+        return
+
+    values = dict((settings or settings_fn("load")).get("values", {"image": True, "video": True}))
+    # "Download all posts" disables the image/video filter entirely.
+    download_all = bool(values.get("download_all") or values.get(DOWNLOAD_ALL_OPTION))
+    if download_all:
+        values = {"image": True, "video": True}
+
+    # Honour the image/video filter even for the local-copy path: with
+    # image-only selected, a video item must not be saved.
+    media_type = item.get("_media_type", "image")
+    if not download_all and not values.get(media_type, False):
+        if progress_hook:
+            progress_hook({
+                "status": "finished",
+                "filename": f"{media_type.capitalize()} downloads are disabled in settings "
+                            f"({'image' if media_type == 'video' else 'video'}-only is selected).",
+            })
         return
 
     source_path = item.get("_source_path", "")
@@ -471,16 +592,16 @@ def download_instagram_post(item: dict, progress_hook=None, settings=None) -> No
             progress_hook({"status": "finished", "filename": "No URL for this post."})
         return
 
-    values = (settings or settings_fn("load")).get("values", {"image": True, "video": True})
     if not any(values.get(opt, False) for opt in MEDIA_OPTIONS):
         if progress_hook:
             progress_hook({"status": "finished", "filename": "Enable image or video in settings."})
         return
 
+    cookie_path = (settings or {}).get("text_values", {}).get("cookie_path") if settings else None
     media_filter = _gallery_dl_filter(values)
     command = [
         "gallery-dl",
-        *_cookies_args(),
+        *_cookies_args(cookie_path),
         *_user_agent_args(),
         *_gallery_dl_options(values),
         "--directory", DOWNLOAD_PATH,
@@ -503,8 +624,11 @@ def download_instagram_post(item: dict, progress_hook=None, settings=None) -> No
             text=True, bufsize=1,
         )
         last_line = ""
+        output_lines: list[str] = []
         for line in process.stdout or []:
             last_line = line.strip()
+            if last_line:
+                output_lines.append(last_line)
             if progress_hook and last_line:
                 progress_hook({
                     "status": "downloading", "_percent_str": "",
@@ -513,6 +637,8 @@ def download_instagram_post(item: dict, progress_hook=None, settings=None) -> No
                 })
         rc = process.wait()
         if rc != 0:
+            if _is_auth_error("\n".join(output_lines)):
+                raise RuntimeError(AUTH_ERROR_MESSAGE)
             raise subprocess.CalledProcessError(rc, command)
     except FileNotFoundError:
         if progress_hook:

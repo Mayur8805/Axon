@@ -2,8 +2,8 @@
   "youtubemusic": {
     "preferredcodec": {
       "flac": false,
-      "opus": true,
-      "mp3": false
+      "opus": false,
+      "mp3": true
     },
     "include_thumbnail": true
   },
@@ -19,7 +19,8 @@
       "image": true,
       "video": false
     },
-    "download_all": true
+    "download_all": false,
+    "cookie_path": "/home/makwana/Documents/MyProject/Axon/instagram_cookies.txt"
   },
   "anime": {
     "720p": false,

@@ -1,9 +1,17 @@
 import os
+import re
+import tempfile
 
+import httpx
 import yt_dlp
 from ytmusicapi import YTMusic
 
-from core.menu import get_input, load_config, save_config
+from core.yt_dlp_update import ensure_yt_dlp_updated
+
+# get_input / load_config / save_config are only used by the TUI entry points and
+# settings persistence. Import them lazily inside those functions so that
+# scrape_results can be called from a backend that does not load the textual
+# stack (which pulls in pyfiglet/textual/etc.).
 
 DOWNLOAD_PATH = "./Downloads/Audio"
 SETTINGS_KEY = "youtubemusic"
@@ -13,16 +21,117 @@ COOKIE_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "youtube_music_cookies.txt",
 )
-# YouTube Music blocks the default web/ios clients with 403s unless the
-# account is verified. The android client is unauthenticated and reliable.
-EXTRACTOR_ARGS = {
-    "youtubemusic": {"player_client": "android"},
-    "web": {"player_client": "android"},
-}
+# Do NOT pin player_client here. Pinning "android" used to work, but YouTube
+# now serves android clients SABR-only streams (no direct URLs) unless a PO
+# token is provided, and skips the client entirely when cookies are present —
+# both cases end in "Only images are available" / "Requested format is not
+# available". yt-dlp's default client set (with the cookie file below) serves
+# normal https formats, so leave it unpinned.
+EXTRACTOR_ARGS = {}
 
 
 def _codec_config(selected_codec):
     return {codec: codec == selected_codec for codec in CODEC_OPTIONS}
+
+
+# YTMusic's search API only advertises tiny thumbnails (60x60 / 120x120),
+# but the underlying image is much larger — the googleusercontent URL just
+# carries a "=wNN-hNN" suffix that is served on demand. Asking for the real
+# size keeps the preview and the embedded cover at full quality instead of
+# a blurry 120px crop.
+_THUMBNAIL_SIZE_RE = re.compile(r"=w(\d+)-h(\d+)")
+_THUMBNAIL_MAX_DIM = 2000
+
+
+def _upscale_thumbnail_url(url):
+    """Return `url` upscaled to a larger size while preserving its aspect ratio.
+
+    The source thumbnail carries a "=wNN-hNN" suffix. We scale both dimensions
+    up proportionally so a rectangle stays a rectangle and a square stays a
+    square, instead of forcing every thumbnail into a square crop.
+    Returns `url` unchanged if it has no suffix.
+    """
+    if not url:
+        return url
+    match = _THUMBNAIL_SIZE_RE.search(url)
+    if not match:
+        return url
+    width, height = int(match.group(1)), int(match.group(2))
+    if not width or not height:
+        return url
+    # Scale up proportionally: the larger side doubles, the other follows ratio.
+    target = max(width, height) * 2
+    factor = target / max(width, height)
+    new_w = max(1, int(round(width * factor)))
+    new_h = max(1, int(round(height * factor)))
+    return _THUMBNAIL_SIZE_RE.sub(f"=w{new_w}-h{new_h}", url)
+
+
+def _square_thumbnail_path(url):
+    """Download `url` and return a local file path.
+
+    The thumbnail is saved with its natural aspect ratio preserved — a square
+    source stays square, a rectangle stays a rectangle. Previously every image
+    was center-cropped to a square, which mangled rectangular covers.
+    Returns `None` if the image cannot be fetched.
+    """
+    if not url:
+        return None
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with httpx.Client(timeout=20, follow_redirects=True) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            content = resp.content
+        if not content:
+            return None
+        # Write the thumbnail to a temp file and close the handle explicitly
+        # before returning. NamedTemporaryFile keeps its own descriptor open
+        # until GC; if it is still open when ffmpeg later reads the file in
+        # _embed_thumbnail_into_audio, the read fails with
+        # "I/O operation on closed file" on some deployments.
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                tmp.write(content)
+                tmp_path = tmp.name
+            im = Image.open(tmp_path)
+            try:
+                im = im.convert("RGB")
+                w, h = im.size
+                if not w or not h:
+                    os.unlink(tmp_path)
+                    return None
+                # Cap the longest side so the embedded cover stays reasonable,
+                # preserving aspect ratio (no square crop).
+                max_dim = _THUMBNAIL_MAX_DIM
+                if w > max_dim or h > max_dim:
+                    im.thumbnail((max_dim, max_dim), Image.LANCZOS)
+                im.save(tmp_path, "JPEG", quality=92)
+            finally:
+                # Explicitly close and release the image BEFORE returning. PIL
+                # keeps the underlying file descriptor open until the image is
+                # garbage-collected; if ffmpeg reads the temp file while that
+                # descriptor is still open, it raises "I/O operation on closed
+                # file" and the cover embed silently fails. Closing here
+                # guarantees the handle is released before ffmpeg runs.
+                im.close()
+                import gc
+
+                gc.collect()
+            return tmp_path
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            return None
+    except Exception:
+        return None
 
 
 def refresh_cookies():
@@ -63,6 +172,7 @@ def refresh_cookies():
 
 
 def youtube_music_scraper():
+    from core.menu import get_input
     get_input(
         "Select an option:",
         fetch_fn=scrape_results,
@@ -91,13 +201,16 @@ def scrape_results(query):
         songs.append({
             "title": song.get("title"),
             "videoId": song.get("videoId"),
-            "thumbnail": song["thumbnails"][-1]["url"] if song.get("thumbnails") else None
+            "thumbnail": _upscale_thumbnail_url(
+                song["thumbnails"][-1]["url"] if song.get("thumbnails") else None
+            ),
         })
 
     return songs
 
 
 def settings_fn(action, settings=None):
+    from core.menu import load_config, save_config
     config = load_config()
     youtube_music_config = config.setdefault(SETTINGS_KEY, {})
     codec_config = youtube_music_config.setdefault(
@@ -136,10 +249,7 @@ def settings_fn(action, settings=None):
 
 def _with_thumbnail_postprocessors(postprocessors, include_thumbnail):
     if include_thumbnail:
-        postprocessors.extend([
-            {"key": "FFmpegThumbnailsConvertor", "format": "jpg"},
-            {"key": "EmbedThumbnail"},
-        ])
+        postprocessors.append({"key": "EmbedThumbnail"})
 
     postprocessors.append({"key": "FFmpegMetadata"})
     return postprocessors
@@ -225,12 +335,75 @@ def _strip_thumbnail_postprocessors(postprocessors):
     ]
 
 
-def _download_with_options(ydl_opts, url):
+def _embed_thumbnail_into_audio(audio_path: str, thumbnail_path: str) -> bool:
+    """Re-embed `thumbnail_path` into `audio_path` using ffmpeg.
+
+    yt-dlp's EmbedThumbnail ignores a pinned "thumbnails" list when the
+    extractor also provides its own thumbnail, so the cover ends up being
+    whatever yt-dlp downloaded (often a rectangle). Copying the audio stream
+    with the square thumbnail muxed in is the reliable way to force a square
+    cover. Returns True on success.
+    """
+    import subprocess
+    # Use the input file's own extension for the temp output. Hardcoding
+    # ".flac" here breaks MP3/opus files: ffmpeg would try to mux a non-FLAC
+    # stream into a FLAC container ("Invalid audio stream. Exactly one FLAC
+    # audio stream is required.") and the thumbnail embed silently fails.
+    ext = os.path.splitext(audio_path)[1] or ".flac"
+    tmp = audio_path + ".tmp" + ext
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", audio_path,
+        "-i", thumbnail_path,
+        "-c", "copy",
+        "-map", "0:0",
+        "-map", "1:0",
+        "-metadata:s:v", "title=Album cover",
+        "-metadata:s:v", "comment=Cover (front)",
+        "-movflags", "+faststart",
+        tmp,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if result.returncode != 0:
+            print("ffmpeg embed failed:", result.stderr[:500])
+            return False
+        os.replace(tmp, audio_path)
+        return True
+    except Exception as exc:
+        print("ffmpeg embed error:", exc)
+        return False
+
+
+def _download_with_options(ydl_opts, url, thumbnail_path=None):
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         ydl.download([url])
+        if thumbnail_path:
+            audio = _newest_audio_file()
+            if audio:
+                _embed_thumbnail_into_audio(audio, thumbnail_path)
+
+
+def _newest_audio_file():
+    """Return the absolute path of the most recently modified audio file."""
+    base = os.path.abspath(DOWNLOAD_PATH)
+    best = None
+    best_mtime = -1.0
+    try:
+        for f in os.listdir(base):
+            if f.lower().endswith((".mp3", ".opus", ".flac")):
+                p = os.path.join(base, f)
+                mt = os.path.getmtime(p)
+                if mt > best_mtime:
+                    best_mtime = mt
+                    best = p
+    except OSError:
+        pass
+    return best
 
 
 def download(item, progress_hook=None, settings=None):
+    ensure_yt_dlp_updated()
     video_id = item.get("videoId", "")
     url = f"https://music.youtube.com/watch?v={video_id}"
     settings = settings or settings_fn("load")
@@ -240,16 +413,23 @@ def download(item, progress_hook=None, settings=None):
         settings.get("selected", "flac"),
     )
     include_thumbnail = bool(values.get(THUMBNAIL_OPTION, True))
+    thumbnail_path = None
+    if include_thumbnail:
+        thumbnail_url = _upscale_thumbnail_url(item.get("thumbnail"))
+        thumbnail_path = _square_thumbnail_path(thumbnail_url)
 
     ydl_opts = build_audio_options(
         codec,
         progress_hook=progress_hook,
-        include_thumbnail=include_thumbnail,
+        # Never let yt-dlp embed its own thumbnail — it ignores the pinned
+        # "thumbnails" list and uses whatever it downloaded (often a
+        # rectangle). We embed the square one ourselves with ffmpeg instead.
+        include_thumbnail=False,
     )
     try:
-        _download_with_options(ydl_opts, url)
+        _download_with_options(ydl_opts, url, thumbnail_path=thumbnail_path)
         return
-    except yt_dlp.utils.DownloadError:
+    except yt_dlp.utils.YoutubeDLError:
         if not include_thumbnail:
             raise
 
@@ -259,4 +439,12 @@ def download(item, progress_hook=None, settings=None):
     ydl_opts_fallback["postprocessors"] = _strip_thumbnail_postprocessors(
         ydl_opts_fallback["postprocessors"]
     )
-    _download_with_options(ydl_opts_fallback, url)
+    try:
+        _download_with_options(ydl_opts_fallback, url)
+    except yt_dlp.utils.YoutubeDLError as exc:
+        # Last resort: if the video exposes no audio-only stream, take any
+        # format so the download still succeeds.
+        if "Requested format is not available" not in str(exc):
+            raise
+        ydl_opts_fallback["format"] = "best"
+        _download_with_options(ydl_opts_fallback, url)
