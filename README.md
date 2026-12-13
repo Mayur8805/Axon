@@ -1,147 +1,84 @@
 # Axon
 
-> A minimal and user-friendly terminal scraper that lets you search and download almost anything from the internet.
+Axon helps you search for and download media using either a terminal interface (TUI) or a browser-based web interface.
 
-Axon is a Python-based TUI (Terminal User Interface) tool designed for fast media downloading directly from your terminal.
+## TUI (Terminal Interface)
 
-Instead of opening multiple websites, dealing with ads, popups, and fake download buttons, Axon provides a clean searchable interface where you can instantly find and download content.
+The TUI is a keyboard-driven way to search and download from the terminal.
 
----
+### Screenshots
 
-## Features
+**Home page**
 
-- 🎵 Download audio from YouTube & YouTube Music
-- 🎬 Download videos from YouTube
-- 🖼 Download images from DuckDuckGo
-- 📄 Download PDFs from PDFDrive
-- ⚡ Fast keyboard-driven workflow
-- 🧠 Search-based interface
-- 📂 Automatic file organization
-- 🖥 Minimal hacker-style TUI
-- 🚀 Built for speed and simplicity
+![Axon TUI home page](screenshot/Home_page.png)
 
----
+**Download page**
 
-## Screenshots
+![Axon TUI download page](screenshot/download_page.png)
 
-### Main Interface
+### Start and download
 
-![Axon Home Page](screenshot/Home_page.png)
-
-### Download Screen
-
-![Axon Download Page](screenshot/download_page.png)
-
-
----
-
-## Why Axon?
-
-Downloading content from the internet usually means:
-
-- searching multiple websites
-- dealing with ads
-- fake buttons
-- slow workflows
-
-Axon simplifies the entire process into:
-
-```text
-Search → Select → Download
-```
-
-Everything happens directly inside the terminal.
-
----
-
-## Tech Stack
-
-- Python
-- Textual
-- Rich
-- yt-dlp
-- Playwright
-- BeautifulSoup
-- ytmusicapi
-
----
-
-## Installation
-
-Clone the repository:
-
-```bash
-git clone https://github.com/Mayur8805/Axon.git
-cd Axon
-```
-
-Install dependencies:
+Install the Python dependencies and launch Axon:
 
 ```bash
 pip install -r requirements.txt
+python3 main.py
 ```
 
-Run Axon:
+Choose a category from the home page, enter a search, then select a result to download. Follow any prompts shown for the selected source or download options. Files are organized under `Downloads/` by category.
+
+## Web Interface
+
+The web interface lets you search, preview results, and download from a browser. Click an image thumbnail to open a larger preview; use the preview arrows to move between results. Anime has quality, audio, and episode options. Music and video settings are planned for a future version.
+
+### Screenshots
+
+**Web home page**
+
+![Axon web home page](screenshot/Home_page(web).png)
+
+**Web download page**
+
+![Axon web download page](screenshot/Download_Page(web).png)
+
+### Start the backend, frontend, and ngrok
+
+From the project folder, run:
 
 ```bash
-python main.py
+python3 server.py -a
 ```
 
----
+This starts the FastAPI backend and the Vite frontend, then opens an ngrok tunnel to the frontend. Open **http://localhost:5173** in your browser to use Axon locally. `server.py` prints the ngrok public URL for remote access. Press `Ctrl+C` in the terminal to stop the services. Install and authenticate ngrok before starting all services.
 
-## Download Locations
+You can also start services separately:
 
-Downloaded files are automatically organized:
-
-```text
-Downloads/
-├── Audio/
-├── Video/
-├── Images/
-└── PDF/
+```bash
+python3 server.py -b   # backend
+python3 server.py -f   # frontend
+python3 server.py -n   # ngrok; frontend should already be running
 ```
 
----
+Search for an item, choose a result, and click **Download**. Use the Settings panel when options are available. Manga downloads can be saved as PDFs; PDF and Manga items are saved under their respective folders in `Downloads/`.
 
-## Current Status
+## Features
 
-Axon is currently in its early development phase.
-
-Some features may contain bugs or incomplete functionality.
-
----
+- Audio search and downloads from YouTube and YouTube Music
+- YouTube video downloads
+- Image search and downloads
+- Anime search and episode downloads
+- PDF, Instagram, movie, and manga tools
+- Organized download folders and a web preview for image thumbnails
 
 ## Future Plans
 
-- Playlist downloads
-- Batch downloading
+- Add settings for music and video downloads in the web interface
+- Fix and improve PDF and manga downloads
+- Playlist and batch downloads
 - Better search engine support
-- Themes and customization
-- Download history
-- Windows support
-- Plugin system
+- Themes, customization, and download history
+- Windows support and a plugin system
 
----
+## Requirements
 
-## Supported Platforms
-
-Currently tested on:
-
-- Linux
-
-May also work on:
-
-- Windows
-- macOS
-
----
-
-## Philosophy
-
-Axon was built for fun, experimentation, and learning.
-
-The goal is simple:
-
-> If you can access it on the internet, you should be able to download it easily.
-
----
+Python dependencies are listed in `requirements.txt`. The web interface also needs Node.js/npm; `server.py` checks for these and prepares project dependencies. ngrok must be installed and authenticated to create the public tunnel.
