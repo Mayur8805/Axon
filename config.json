@@ -9,15 +9,16 @@
   },
   "youtubeformusic": {
     "preferredcodec": {
-      "flac": false,
+      "flac": true,
       "opus": false,
-      "mp3": true
-    }
+      "mp3": false
+    },
+    "include_thumbnail": true
   },
   "instagram": {
     "media": {
       "image": true,
-      "video": false
+      "video": true
     },
     "download_all": false,
     "cookie_path": "/home/makwana/Documents/MyProject/Axon/instagram_cookies.txt"

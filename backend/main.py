@@ -287,27 +287,38 @@ async def ig_media(filename: str):
     )
 
 
-@app.get("/api/settings")
-async def get_settings(site: str = "Instagram"):
-    """Return persisted settings for a site (currently only Instagram).
+def _settings_handler(category: str, site: str):
+    """Return the TUI settings handler for a web search source, when it has one."""
+    handlers = {
+        ("audio", "YouTube"): ("audio.youtube", "settings_fn"),
+        ("audio", "YouTube Music"): ("audio.youtube_music", "settings_fn"),
+        ("anime", "AniList"): ("video.ani_cli", "settings_fn"),
+        ("images", "Instagram"): ("image.instagram", "settings_fn"),
+        ("instagram", "Instagram"): ("image.instagram", "settings_fn"),
+        ("video", "JDownloader"): ("video.Jdownloader", "dinotube_settings_fn"),
+    }
+    target = handlers.get((category, site))
+    if not target:
+        return None
+    import importlib
+    return getattr(importlib.import_module(target[0]), target[1])
 
-    The web page pre-fills its settings from here so a cookie path saved
-    earlier — in the web UI or the TUI — is remembered next time.
-    """
-    if site == "Instagram":
-        from image.instagram import settings_fn
-        return {"site": site, "settings": settings_fn("load")}
-    return {"site": site, "settings": None}
+
+@app.get("/api/settings")
+async def get_settings(site: str = "Instagram", category: str = "images"):
+    handler = _settings_handler(category, site)
+    return {"site": site, "category": category, "settings": handler("load") if handler else None}
 
 
 @app.post("/api/settings")
 async def save_settings(payload: dict = Body(...)):
     """Persist settings for a site into config.json (shared with the TUI)."""
     site = payload.get("site", "")
+    category = payload.get("category", "")
     settings = payload.get("settings") or None
-    if site == "Instagram" and settings:
-        from image.instagram import settings_fn
-        settings_fn("save", settings)
+    handler = _settings_handler(category, site)
+    if handler and settings:
+        handler("save", settings)
         return {"status": "saved"}
     return {"status": "error", "error": "unsupported settings target"}
 
