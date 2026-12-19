@@ -49,7 +49,9 @@ From the project folder, run:
 python3 server.py -a
 ```
 
-This starts the FastAPI backend and the Vite frontend, then opens an ngrok tunnel to the frontend. Open **http://localhost:5173** in your browser to use Axon locally. `server.py` prints the ngrok public URL for remote access. Press `Ctrl+C` in the terminal to stop the services. Install and authenticate ngrok before starting all services.
+This starts the FastAPI backend and the Vite frontend, then opens an ngrok tunnel to the frontend. Open **http://localhost:5173** in your browser to use Axon locally. `server.py` prints the ngrok public URL for remote access. Press `Ctrl+C` in the terminal to stop the services.
+
+Set `NGROK_TOKEN` in your shell environment or in a local, untracked `.env` file in the project folder. The launcher passes it to ngrok as `NGROK_AUTHTOKEN`. If ngrok is missing, the launcher downloads the official Linux x86-64 or ARM64 agent into `~/.local/bin`. Run `python3 server.py -a` once; it starts all services and prints the public URL. If you start the tunnel separately with `-n`, use it only after the backend and frontend are already running.
 
 You can also start services separately:
 

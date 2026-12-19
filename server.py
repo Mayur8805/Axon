@@ -2,7 +2,9 @@
 """Prepare and run Axon's backend, frontend, and ngrok tunnel."""
 
 import argparse
+import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -10,7 +12,11 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -273,22 +279,126 @@ def free_backend_port():
 
 def ensure_ngrok():
     ngrok = shutil.which("ngrok")
-    if not ngrok:
+    if ngrok:
+        return ngrok
+
+    local_bin = Path.home() / ".local" / "bin"
+    installed = local_bin / ("ngrok.exe" if os.name == "nt" else "ngrok")
+    if installed.is_file():
+        return installed
+
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    if system != "linux" or machine not in ("x86_64", "amd64", "aarch64", "arm64"):
         raise LauncherError(
-            "ngrok is not installed or is not on PATH. Install it from "
-            "https://ngrok.com/download, then run this command again."
+            "ngrok is not installed. Automatic installation currently supports Linux "
+            "x86-64 and ARM64; install ngrok from https://ngrok.com/download."
         )
-    return ngrok
+
+    architecture = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+    archive_url = (
+        "https://bin.ngrok.com/c/bNyj1mQVY4c/"
+        f"ngrok-v3-stable-linux-{architecture}.tgz"
+    )
+    print("ngrok was not found; downloading the official Linux agent...", flush=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="axon-ngrok-") as temp_dir:
+            archive_path = Path(temp_dir) / "ngrok.tgz"
+            with urllib.request.urlopen(archive_url, timeout=60) as response:
+                with archive_path.open("wb") as archive_file:
+                    shutil.copyfileobj(response, archive_file)
+
+            with tarfile.open(archive_path, "r:gz") as archive:
+                binary = next(
+                    (member for member in archive.getmembers()
+                     if Path(member.name).name == "ngrok" and member.isfile()),
+                    None,
+                )
+                if binary is None:
+                    raise LauncherError("The downloaded ngrok archive contains no ngrok executable.")
+                source = archive.extractfile(binary)
+                if source is None:
+                    raise LauncherError("Could not read ngrok from the downloaded archive.")
+                local_bin.mkdir(parents=True, exist_ok=True)
+                with source, installed.open("wb") as destination:
+                    shutil.copyfileobj(source, destination)
+        installed.chmod(0o755)
+    except (OSError, tarfile.TarError, urllib.error.URLError) as error:
+        raise LauncherError(f"Could not download or install ngrok: {error}") from error
+
+    print(f"Installed ngrok at {installed}", flush=True)
+    return installed
 
 
-def start_process(command, cwd=ROOT):
+def ngrok_environment():
+    """Pass NGROK_TOKEN to the agent without putting it in process arguments."""
+    environment = os.environ.copy()
+    token = environment.get("NGROK_TOKEN") or environment.get("NGROK_AUTHTOKEN")
+
+    env_file = ROOT / ".env"
+    if not token and env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                name, separator, value = line.partition("=")
+                if separator and name.strip() in ("NGROK_TOKEN", "NGROK_AUTHTOKEN"):
+                    token = value.strip().strip("\"'")
+                    if token:
+                        break
+        except OSError:
+            pass
+
+    if token:
+        environment["NGROK_AUTHTOKEN"] = token
+    return environment
+
+
+def wait_for_ngrok_url(process, timeout=20):
+    """Read the public URL from ngrok's local inspector API for a clear startup message."""
+    deadline = time.monotonic() + timeout
+    api_url = "http://127.0.0.1:4040/api/tunnels"
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            return None
+        try:
+            with urllib.request.urlopen(api_url, timeout=1) as response:
+                tunnels = json.load(response).get("tunnels", [])
+            for tunnel in tunnels:
+                public_url = tunnel.get("public_url", "")
+                address = str((tunnel.get("config") or {}).get("addr", ""))
+                if public_url.startswith("https://") and str(FRONTEND_PORT) in address:
+                    return public_url
+        except (OSError, urllib.error.URLError, json.JSONDecodeError):
+            pass
+        time.sleep(0.25)
+    return None
+
+
+def active_ngrok_url():
+    """Return a local ngrok agent's active URL for Axon's frontend, if present."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:4040/api/tunnels", timeout=1) as response:
+            tunnels = json.load(response).get("tunnels", [])
+    except (OSError, urllib.error.URLError, json.JSONDecodeError):
+        return None
+    for tunnel in tunnels:
+        public_url = tunnel.get("public_url", "")
+        address = str((tunnel.get("config") or {}).get("addr", ""))
+        if public_url.startswith("https://") and str(FRONTEND_PORT) in address:
+            return public_url
+    return None
+
+
+def start_process(command, cwd=ROOT, env=None):
     print(f"\nStarting: {shlex.join(str(part) for part in command)}", flush=True)
     options = {"cwd": cwd}
     if os.name == "posix":
         options["start_new_session"] = True
     elif os.name == "nt":
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    return subprocess.Popen([str(part) for part in command], **options)
+    return subprocess.Popen([str(part) for part in command], env=env, **options)
 
 
 def stop_process(process):
@@ -338,7 +448,26 @@ def run_services(services):
     processes = []
     try:
         for name, command, cwd in services:
-            processes.append((name, start_process(command, cwd)))
+            if name == "ngrok":
+                existing_url = active_ngrok_url()
+                if existing_url:
+                    print(f"\nAn ngrok tunnel is already forwarding Axon's frontend: {existing_url}\n", flush=True)
+                    continue
+            env = ngrok_environment() if name == "ngrok" else None
+            process = start_process(command, cwd, env=env)
+            processes.append((name, process))
+            if name == "ngrok":
+                public_url = wait_for_ngrok_url(process)
+                if public_url:
+                    print(f"\nAxon is available at: {public_url}\n", flush=True)
+                elif process.poll() is None:
+                    print(
+                        "\nngrok started, but its local inspector did not report a URL yet. "
+                        "Check http://127.0.0.1:4040 or the ngrok dashboard.\n",
+                        flush=True,
+                    )
+        if not processes:
+            return 0
         stopped_name, return_code = wait_for_processes(processes)
         if stopped_name not in ("interrupt", services[-1][0]) or len(services) > 1:
             if stopped_name != "interrupt":
