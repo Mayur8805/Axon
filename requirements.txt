@@ -18,6 +18,7 @@ idna==3.13
 linkify-it-py==2.1.0
 lxml==6.1.0
 markdown-it-py==4.0.0
+myjdapi==1.1.12
 mdit-py-plugins==0.5.0
 mdurl==0.1.2
 pillow==10.4.0
@@ -40,7 +41,7 @@ Telethon==1.40.0
 typing_extensions==4.16.0
 uc-micro-py==2.0.0
 urllib3==2.6.3
-yt-dlp==2026.3.17
+yt-dlp[default]>=2026.12.12
 ytmusicapi==1.12.0
 gallery-dl
 selenium>=4.6

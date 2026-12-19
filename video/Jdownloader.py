@@ -29,6 +29,7 @@ QUALITY_OPTIONS = ["All", "HD", "4K"]
 
 email = os.getenv("JD_EMAIL")
 password = os.getenv("JD_PASSWORD")
+configured_device_name = os.getenv("JD_DEVICE_NAME")
 DOWNLOAD_PATH  = os.path.abspath("Downloads/Videos")
 os.makedirs(DOWNLOAD_PATH, exist_ok=True)
 
@@ -66,6 +67,31 @@ def _launch_jdownloader() -> None:
     )
 
 
+def _get_jdownloader_device():
+    """Choose the configured My.JDownloader device, or its first registered device."""
+    devices = jd.list_devices() or []
+    if not devices:
+        raise ConnectionError("No JDownloader devices are registered with this My.JDownloader account")
+
+    device_name = configured_device_name
+    if device_name:
+        known_names = [item.get("name") for item in devices if isinstance(item, dict)]
+        if device_name not in known_names:
+            raise ConnectionError(
+                f"JD_DEVICE_NAME '{device_name}' was not found. Available devices: "
+                + ", ".join(name for name in known_names if name)
+            )
+    else:
+        # My.JDownloader returns the user's registered devices; use the first one
+        # automatically when no explicit device is configured.
+        first_device = devices[0]
+        device_name = first_device.get("name") if isinstance(first_device, dict) else None
+        if not device_name:
+            raise ConnectionError("My.JDownloader returned a device without a name")
+
+    return jd.get_device(device_name)
+
+
 def _connect(force=False):
     global device
     if device is not None and not force:
@@ -73,25 +99,34 @@ def _connect(force=False):
     if force:
         device = None
     try:
+        if not email or not password:
+            raise ConnectionError("Set JD_EMAIL and JD_PASSWORD for your My.JDownloader account")
         jd.connect(email, password)
-        device = jd.get_device("JDownloader@makwana")
-    except Exception:
+        device = _get_jdownloader_device()
+    except Exception as first_error:
         device = None
         # JDownloader is likely not running — try to launch it in the background
         # and wait for it to come online, then retry once.
-        if not _is_jdownloader_running():
+        device_configuration_error = isinstance(first_error, ConnectionError) and (
+            "Set JD_EMAIL" in str(first_error)
+            or "No JDownloader devices" in str(first_error)
+            or "JD_DEVICE_NAME" in str(first_error)
+        )
+        if not device_configuration_error and not _is_jdownloader_running():
             _launch_jdownloader()
             for _ in range(30):
                 time.sleep(2)
                 try:
                     jd.connect(email, password)
-                    device = jd.get_device("JDownloader@makwana")
+                    device = _get_jdownloader_device()
                     return device
                 except Exception:
                     continue
         raise ConnectionError(
-            "Start the JDownloader first"
-        )
+            "Could not connect to a My.JDownloader device. Make sure JDownloader is "
+            "running and online, and JD_EMAIL/JD_PASSWORD are correct. "
+            f"Details: {first_error}"
+        ) from first_error
     return device
 
 
