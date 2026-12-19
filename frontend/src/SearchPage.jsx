@@ -178,24 +178,13 @@ export default function SearchPage() {
         setDownloading(false)
         src.close()
         if (data.status === "done" && data.filename) {
-          (async () => {
-            try {
-              const r = await fetch(`/api/download/${jobId}/file`)
-              if (!r.ok) {
-                throw new Error("File not ready")
-              }
-              const blob = await r.blob()
-              if (context.collectFile) {
-                context.onSettled?.({ ...data, status: "ready", blob })
-                return
-              }
-              triggerBlobDownload(blob, data.filename || 'download.mp3')
-              context.onSettled?.(data)
-            } catch (err) {
-              console.error("Auto-download failed:", err)
-              context.onSettled?.({ status: "error", error: "Could not retrieve the completed file" })
-            }
-          })()
+          const fileUrl = `/api/download/${jobId}/file`
+          if (context.collectFile) {
+            context.onSettled?.({ ...data, status: "ready", fileUrl })
+            return
+          }
+          triggerFileDownload(fileUrl, data.filename)
+          context.onSettled?.(data)
         } else if (context.fromQueue) {
           context.onSettled?.(data)
         }
@@ -284,7 +273,7 @@ export default function SearchPage() {
           onSettled: resolve,
         })
       })
-      if (result.status !== "ready" || !result.blob) {
+      if (result.status !== "ready" || !result.fileUrl) {
         entries = entries.map((item, i) => i === index ? { ...item, state: "error", error: result.error || "Could not retrieve the completed file" } : item)
         queueRef.current = entries
         setQueue(entries)
@@ -293,7 +282,7 @@ export default function SearchPage() {
         break
       }
 
-      triggerBlobDownload(result.blob, result.filename || "download.mp3")
+      triggerFileDownload(result.fileUrl, result.filename || "download")
       entries = entries.map((item, i) => i === index ? { ...item, state: "downloaded", error: "" } : item)
       queueRef.current = entries
       setQueue(entries)
@@ -758,15 +747,13 @@ function formatBytes(n) {
   return `${v.toFixed(v >= 10 ? 0 : 1)} ${units[i]}`
 }
 
-function triggerBlobDownload(blob, filename) {
-  const url = URL.createObjectURL(blob)
+function triggerFileDownload(url, filename) {
   const link = document.createElement("a")
   link.href = url
   link.download = filename
   document.body.appendChild(link)
   link.click()
   link.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }
 
 function TuiSettings({ category, settings, onChange }) {

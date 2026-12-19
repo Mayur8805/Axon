@@ -30,7 +30,10 @@ QUALITY_OPTIONS = ["All", "HD", "4K"]
 email = os.getenv("JD_EMAIL")
 password = os.getenv("JD_PASSWORD")
 configured_device_name = os.getenv("JD_DEVICE_NAME")
-DOWNLOAD_PATH  = os.path.abspath("Downloads/Videos")
+# Resolve downloads from the project location, not the process working
+# directory. The web backend serves completed files from this same directory.
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DOWNLOAD_PATH = os.path.join(PROJECT_ROOT, "Downloads", "Videos")
 os.makedirs(DOWNLOAD_PATH, exist_ok=True)
 
 jd = Myjdapi()

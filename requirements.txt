@@ -4,7 +4,7 @@ uvicorn==0.54.0
 websockets>=14
 beautifulsoup4==4.14.3
 bs4==0.0.2
-certifi==2026.4.22
+certifi>=2026.10.19
 charset-normalizer==3.4.7
 click==8.3.3
 ddgs==9.14.2
